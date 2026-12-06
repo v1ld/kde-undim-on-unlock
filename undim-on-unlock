@@ -1,20 +1,275 @@
-#!/bin/bash
-# Workaround for KDE bug 513809: PowerDevil sometimes leaves KWin's output
-# dimming at 30% after the screen wakes. On every unlock, wait a moment for
-# PowerDevil to undim, then force dimming back to 100% if it is still lower.
-OUTPUT="${1:-DP-1}"
+#!/usr/bin/env python3
+"""undim-on-unlock: reset stuck screen dimming (KDE bug 513809).
 
-fix() {
-    sleep 3
-    if kscreen-doctor -o 2>/dev/null | grep -qE 'dimming to ([0-9]|[1-9][0-9])%'; then
-        logger -t undim-on-unlock "dimming stuck on $OUTPUT, resetting to 100%"
-        kscreen-doctor "output.$OUTPUT.dimming.100" >/dev/null 2>&1
-    fi
-}
+PowerDevil sometimes leaves KWin's output dimming at 30% after the screen
+wakes, with or without a lock in between. Nothing is announced on D-Bus when
+the screen wakes, so this watches for two things: "the user became active
+after being idle", using the Wayland ext-idle-notify-v1 protocol (a small
+built-in client, no extra packages), and the screen locker's "unlocked"
+signal. After each it checks the output's dimming a few times and sets it
+back to 100% if it is lower.
 
-dbus-monitor --session "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'" |
-while read -r line; do
-    case "$line" in
-        *"boolean false"*) fix & ;;
-    esac
-done
+Usage: undim-on-unlock [OUTPUT]      (default DP-1)
+Environment:
+  UNDIM_IDLE_SEC   idle time that arms a check (default 15; keep it well
+                   below the "dim screen" timeout)
+  UNDIM_CHECKS     seconds after activity to check (default "2 6 20 45";
+                   keep the last below the "dim screen" timeout)
+  UNDIM_DEBUG=1    also log every idle/active change and every check
+"""
+import os, re, select, socket, struct, subprocess, sys, syslog, time
+
+OUTPUT = sys.argv[1] if len(sys.argv) > 1 else "DP-1"
+IDLE_MS = int(float(os.environ.get("UNDIM_IDLE_SEC", "15")) * 1000)
+CHECKS = [float(x) for x in os.environ.get("UNDIM_CHECKS", "2 6 20 45").split()]
+DEBUG = os.environ.get("UNDIM_DEBUG") == "1"
+
+syslog.openlog("undim-on-unlock")
+
+
+def log(msg):
+    syslog.syslog(syslog.LOG_INFO, msg)
+
+
+def debug(msg):
+    if DEBUG:
+        log(msg)
+
+
+# ------------------------------------------------------------------ dimming
+
+_last_error = None
+
+
+def problem(msg):
+    """Log a failure once, not on every check."""
+    global _last_error
+    if msg != _last_error:
+        log(msg)
+        _last_error = msg
+
+
+def dimming():
+    """Current dimming percent of the output, or None if it can't be read."""
+    try:
+        r = subprocess.run(["kscreen-doctor", "-o"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problem("kscreen-doctor failed: %s" % e)
+        return None
+    text = re.sub(r"\x1b\[[0-9;]*m", "", r.stdout)
+    # Take the section of our output if it can be found, else the whole text.
+    parts = re.split(r"(?m)^Output: ", text)
+    mine = [p for p in parts if re.match(r"\d+ %s\b" % re.escape(OUTPUT), p)]
+    m = re.search(r"dimming to (\d+)%", mine[0] if mine else text)
+    if not m:
+        problem("no 'dimming to N%%' in kscreen-doctor output (exit %d): %s"
+                % (r.returncode, (r.stderr or text).strip()[:200]))
+        return None
+    return int(m.group(1))
+
+
+def check(why):
+    d = dimming()
+    debug("check (%s): dimming %s" % (why, d))
+    if d is not None and d < 100:
+        log("dimming stuck at %d%% on %s (%s), resetting to 100%%" % (d, OUTPUT, why))
+        try:
+            subprocess.run(["kscreen-doctor", "output.%s.dimming.100" % OUTPUT],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("reset failed: %s" % e)
+
+
+# -------------------------------------------------------- Wayland idle watch
+
+def _wstr(s):
+    b = s.encode() + b"\0"
+    return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+class Unsupported(Exception):
+    pass
+
+
+class IdleWatch:
+    """Minimal Wayland client: yields 'idled' / 'resumed' events."""
+
+    def __init__(self, timeout_ms):
+        self.buf = b""
+        self.next_id = 2
+        self.objs = {}
+        self.globals = {}
+        self.events = []
+        self.sock = self._connect()
+        reg = self._new("wl_registry")
+        self._send(1, 1, struct.pack("=I", reg))                 # wl_display.get_registry
+        self._roundtrip()
+        if "ext_idle_notifier_v1" not in self.globals or "wl_seat" not in self.globals:
+            raise Unsupported("the compositor does not offer ext_idle_notifier_v1")
+        seat = self._bind(reg, "wl_seat", 1)
+        version = min(self.globals["ext_idle_notifier_v1"][1], 2)
+        notifier = self._bind(reg, "ext_idle_notifier_v1", version)
+        self.notif = self._new("ext_idle_notification_v1")
+        # v2 has get_input_idle_notification, which ignores idle inhibitors
+        # (a playing video), so it can never miss a dim. v1 respects them.
+        self._send(notifier, 2 if version >= 2 else 1,
+                   struct.pack("=III", self.notif, timeout_ms, seat))
+        self._roundtrip()
+        self.input_only = version >= 2
+
+    def _connect(self):
+        rt = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
+        disp = os.environ.get("WAYLAND_DISPLAY")
+        names = [disp] if disp else []
+        try:
+            names += sorted(f for f in os.listdir(rt)
+                            if f.startswith("wayland-") and not f.endswith(".lock"))
+        except OSError:
+            pass
+        last = "none found in %s" % rt
+        for n in names:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.connect(n if os.path.isabs(n) else os.path.join(rt, n))
+                return s
+            except OSError as e:
+                s.close()
+                last = e
+        raise ConnectionError("no Wayland socket (%s)" % last)
+
+    def _new(self, iface):
+        i = self.next_id
+        self.next_id += 1
+        self.objs[i] = iface
+        return i
+
+    def _send(self, obj, opcode, payload=b""):
+        self.sock.sendall(struct.pack("=II", obj, ((8 + len(payload)) << 16) | opcode) + payload)
+
+    def _bind(self, reg, ifname, version):
+        oid = self._new(ifname)
+        self._send(reg, 0, struct.pack("=I", self.globals[ifname][0]) + _wstr(ifname)
+                   + struct.pack("=II", version, oid))          # wl_registry.bind
+        return oid
+
+    def _roundtrip(self):
+        cb = self._new("wl_callback")
+        self._send(1, 0, struct.pack("=I", cb))                  # wl_display.sync
+        deadline = time.monotonic() + 5
+        while self.objs.get(cb) != "done":
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise ConnectionError("the compositor did not answer")
+            self.read()
+
+    @staticmethod
+    def _str(payload, off):
+        n = struct.unpack_from("=I", payload, off)[0]
+        return payload[off + 4:off + 4 + max(0, n - 1)].decode("utf-8", "replace"), off + 4 + n + (-n % 4)
+
+    def read(self):
+        data = self.sock.recv(65536)
+        if not data:
+            raise ConnectionError("the compositor closed the connection")
+        self.buf += data
+        while len(self.buf) >= 8:
+            obj, so = struct.unpack_from("=II", self.buf)
+            size, opcode = so >> 16, so & 0xFFFF
+            if size < 8:
+                raise ConnectionError("bad message from the compositor")
+            if len(self.buf) < size:
+                break
+            payload, self.buf = self.buf[8:size], self.buf[size:]
+            iface = self.objs.get(obj)
+            if obj == 1 and opcode == 0:                         # wl_display.error
+                _, code = struct.unpack_from("=II", payload)
+                raise ConnectionError("Wayland error %d: %s" % (code, self._str(payload, 8)[0]))
+            if iface == "wl_registry" and opcode == 0:           # global
+                name = struct.unpack_from("=I", payload)[0]
+                ifname, off = self._str(payload, 4)
+                self.globals[ifname] = (name, struct.unpack_from("=I", payload, off)[0])
+            elif iface == "wl_callback" and opcode == 0:
+                self.objs[obj] = "done"
+            elif obj == self.__dict__.get("notif") and opcode in (0, 1):
+                self.events.append("idled" if opcode == 0 else "resumed")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------- main
+
+def unlock_monitor():
+    """A second trigger: the screen locker's "unlocked" signal on D-Bus."""
+    try:
+        return subprocess.Popen(
+            ["dbus-monitor", "--session",
+             "type='signal',interface='org.freedesktop.ScreenSaver',member='ActiveChanged'"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        log("dbus-monitor not available (%s); watching activity only" % e)
+        return None
+
+
+def run():
+    watch = IdleWatch(IDLE_MS)
+    log("watching %s: checks %s s after activity that follows %g s idle (%s; dimming now %s%%)"
+        % (OUTPUT, " ".join("%g" % c for c in CHECKS), IDLE_MS / 1000,
+           "input idle" if watch.input_only else "idle, respects inhibitors", dimming()))
+    due = [time.monotonic() + 1]          # one check at start-up
+    why = "start"
+    locks = unlock_monitor()
+    try:
+        while True:
+            wait = max(0, due[0] - time.monotonic()) if due else None
+            fds = [watch.sock] + ([locks.stdout] if locks else [])
+            ready = select.select(fds, [], [], wait)[0]
+            if watch.sock in ready:
+                watch.read()
+            if locks and locks.stdout in ready:
+                data = os.read(locks.stdout.fileno(), 65536)
+                if not data:
+                    problem("dbus-monitor stopped; unlocks are no longer watched")
+                    locks = None
+                elif b"boolean false" in data:
+                    debug("unlocked")
+                    due = [time.monotonic() + c for c in CHECKS]
+                    why = "unlock"
+            for ev in watch.events:
+                debug(ev)
+                if ev == "idled":
+                    due = []              # idle again: a dim would now be legitimate
+                else:
+                    now = time.monotonic()
+                    due = [now + c for c in CHECKS]
+                    why = "active after idle"
+            watch.events = []
+            if due and time.monotonic() >= due[0]:
+                due.pop(0)
+                check(why)
+    finally:
+        watch.close()
+        if locks:
+            locks.kill()
+            locks.wait()
+
+
+def main():
+    while True:
+        try:
+            run()
+        except Unsupported as e:
+            log("giving up: %s" % e)
+            return 0                      # exit 0 so systemd doesn't restart in a loop
+        except (ConnectionError, OSError, struct.error) as e:
+            problem("idle watch lost (%s); retrying every 30 s" % e)
+            time.sleep(30)
+        except KeyboardInterrupt:
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
